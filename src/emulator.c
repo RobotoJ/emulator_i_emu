@@ -464,6 +464,24 @@ void EMUUpdateState(Emulator* ctx)
 	}
 }
 
+static u16 crc16_emu(const u8 *data, size_t len)
+{
+    u16 crc = 0x0000;
+
+    for(size_t i = 0; i < len; i++) {
+        crc ^= (u16)data[i] << 8;
+
+        for(int bit = 0; bit < 8; bit++) {
+            if(crc & 0x8000)
+                crc = (crc << 1) ^ 0x8005;
+            else
+                crc <<= 1;
+        }
+    }
+
+    return crc;  /* final XOR = 0x0000 */
+}
+
 u8 EMUReceiveFDD(Emulator* ctx)
 {
 	FDD* fdd = &ctx->fdd;
@@ -477,30 +495,35 @@ u8 EMUReceiveFDD(Emulator* ctx)
 			return fdd->track;
 		case 1: /* first byte of CRC-16 */
 			fdd->state++;
-			return 0;
+			return crc16_emu(&fdd->track, 1) >> 8;
 		case 2: /* second byte of CRC-16 */
 			fdd->state++;
-			return 0;
+			return crc16_emu(&fdd->track, 1) & 0xFF;
 		case 3:
 		case 4: /* gap */
 			fdd->state++;
 			return 0;
 		default:
+		{
 			u16 off = fdd->state - 5;
 			if(off < FDD_TRACK_SIZE) {
 				/* track data */
 				fdd->state++;
 				u8* trackdata = fdd->data + fdd->track * FDD_TRACK_SIZE;
 				return trackdata[off];
-			} else if(off + 2 < FDD_TRACK_SIZE) {
+			} else if(off < FDD_TRACK_SIZE + 2) {
 				/* CRC-16 */
 				fdd->state++;
 				off -= FDD_TRACK_SIZE;
-				return 0xAA;
+				if (off == 0)
+					return crc16_emu(fdd->data + fdd->track * FDD_TRACK_SIZE, FDD_TRACK_SIZE) >> 8;
+				else
+					return crc16_emu(fdd->data + fdd->track * FDD_TRACK_SIZE, FDD_TRACK_SIZE) & 0xFF;
 			} else {
-				printf(":: FDD RX READING ZERO!\n");
+				printf(":: FDD RX READING ZERO! STATE=%X\n", fdd->state);
 			}
 			return 0;
+		}
 	}
 }
 

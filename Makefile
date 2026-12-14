@@ -24,7 +24,13 @@ CFLAGS		:=	$(OPTFLAGS) -g -Wall -std=c99 \
 			$(INCLUDE) -DUNIX $(SANITIZE) \
 			-DUSE_FLOAT
 
-LDFLAGS		:=	-Wl,-x -Wl,--gc-sections $(SANITIZE) $(OPTFLAGS) -lm
+ifeq ($(shell uname -s),Darwin)
+    LDFLAGS := -Wl,-x -Wl,-dead_strip $(SANITIZE) $(OPTFLAGS) -lm
+    MAPFLAGS := -Wl,-map,$(@:.elf=.map)
+else
+    LDFLAGS := -Wl,-x -Wl,--gc-sections $(SANITIZE) $(OPTFLAGS) -lm
+    MAPFLAGS := -Wl,-Map=$(@:.elf=.map)
+endif
 
 CFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.c)))
 
@@ -69,7 +75,7 @@ $(OUTPUT): $(TARGET).elf
 
 $(TARGET).elf: $(OFILES)
 	@echo "[LD]    $(notdir $@)"
-	@$(LD) $(LDFLAGS) $(OFILES) -o $@ -Wl,-Map=$(@:.elf=.map)
+	@$(LD) $(LDFLAGS) $(OFILES) -o $@ $(MAPFLAGS)
 
 -include $(DEPSDIR)/*.d
 
