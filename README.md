@@ -17,7 +17,17 @@ Features
 Compiling
 ---------
 
-You need a Linux system with gcc and make. To compile the project, run `make` in the root directory.
+You need gcc/clang and make. To compile the command-line emulator, run `make` in the root directory.
+
+On macOS, build the native graphical app with:
+```
+make macos-app
+open "build/Emulator I.app"
+```
+
+The app provides a front-panel LED view, floppy-image selection, run/pause
+control, and buttons for the first keyboard keys. The command-line emulator
+remains available as `./emulator`.
 
 
 Usage

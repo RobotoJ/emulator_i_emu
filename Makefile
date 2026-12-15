@@ -16,6 +16,7 @@ TARGET		:=	emulator
 INCLUDES	:=	include
 SOURCES		:=	src
 BUILD		:=	build
+MAC_APP		:=	$(BUILD)/Emulator I.app
 
 OPTFLAGS	:=	-O3 -flto
 
@@ -43,7 +44,7 @@ export	INCLUDE	:=	$(foreach dir,$(INCLUDES),-I$(CURDIR)/$(dir)) \
 				-I$(CURDIR)/$(BUILD)
 export	OUTPUT	:=	$(CURDIR)/$(TARGET)
 
-.PHONY: $(BUILD) clean all
+.PHONY: $(BUILD) clean all macos-app
 
 $(BUILD):
 	@echo compiling...
@@ -53,6 +54,15 @@ $(BUILD):
 clean:
 	@echo "[CLEAN]"
 	@rm -rf $(BUILD) $(TFILES) $(OFILES) demo
+
+macos-app:
+	@echo "[MACOS APP]"
+	@mkdir -p "$(BUILD)/Emulator I.app/Contents/MacOS" "$(BUILD)/Emulator I.app/Contents/Resources"
+	@clang -O3 -g -Wall -std=c99 -DUNIX -DUSE_FLOAT -Iinclude \
+		src/emulator.c src/z80.c src/z80info.c src/trace.c macos/main.m \
+		-framework Cocoa -lm -o "$(BUILD)/Emulator I.app/Contents/MacOS/Emulator I"
+	@cp macos/Info.plist "$(BUILD)/Emulator I.app/Contents/Info.plist"
+	@cp roms/820816-0181.bin "$(BUILD)/Emulator I.app/Contents/Resources/820816-0181.bin"
 
 $(TARGET): $(TFILES)
 
