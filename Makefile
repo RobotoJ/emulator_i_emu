@@ -60,7 +60,7 @@ macos-app:
 	@mkdir -p "$(BUILD)/Emulator I.app/Contents/MacOS" "$(BUILD)/Emulator I.app/Contents/Resources"
 	@clang -O3 -g -Wall -std=c99 -DUNIX -DUSE_FLOAT -Iinclude \
 		src/emulator.c src/z80.c src/z80info.c src/trace.c macos/main.m \
-		-framework Cocoa -lm -o "$(BUILD)/Emulator I.app/Contents/MacOS/Emulator I"
+		-framework Cocoa -framework AudioToolbox -lm -o "$(BUILD)/Emulator I.app/Contents/MacOS/Emulator I"
 	@cp macos/Info.plist "$(BUILD)/Emulator I.app/Contents/Info.plist"
 	@cp roms/820816-0181.bin "$(BUILD)/Emulator I.app/Contents/Resources/820816-0181.bin"
 

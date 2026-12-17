@@ -1,4 +1,5 @@
 #import <Cocoa/Cocoa.h>
+#import <AudioToolbox/AudioToolbox.h>
 #include <stdio.h>
 #define BOOL EMU_BOOL
 #include "emulator.h"
@@ -6,6 +7,17 @@
 #undef BOOL
 
 static const NSInteger kCyclesPerTick = 10000;
+
+static OSStatus EmulatorAudioRender(void *refCon, AudioUnitRenderActionFlags *flags,
+	const AudioTimeStamp *timestamp, UInt32 bus, UInt32 frames, AudioBufferList *bufferList)
+{
+	(void)flags;
+	(void)timestamp;
+	(void)bus;
+	if(!bufferList || bufferList->mNumberBuffers == 0) return noErr;
+	EMUAudioRender((Emulator *)refCon, (float *)bufferList->mBuffers[0].mData, frames, 44100);
+	return noErr;
+}
 static const u8 kSequencerKeyIds[] = {0, 1, 2, 3, 4, 5, 6, 7};
 
 @class PianoView;
@@ -18,7 +30,7 @@ static const u8 kSequencerKeyIds[] = {0, 1, 2, 3, 4, 5, 6, 7};
 @interface PianoView : NSView
 @property(nonatomic, assign) id<PianoViewTarget> target;
 @property(nonatomic, assign) NSUInteger mouseMidi;
-@property(nonatomic, assign) NSUInteger keyboardMidi;
+@property(nonatomic, strong) NSMutableIndexSet *keyboardMidis;
 @end
 
 @implementation PianoView
@@ -87,7 +99,7 @@ static const u8 kSequencerKeyIds[] = {0, 1, 2, 3, 4, 5, 6, 7};
 		NSUInteger semitone = midi % 12;
 		BOOL isWhite = semitone == 0 || semitone == 2 || semitone == 4 || semitone == 5 || semitone == 7 || semitone == 9 || semitone == 11;
 		if (!isWhite) continue;
-		if (midi == self.mouseMidi || midi == self.keyboardMidi) {
+		if (midi == self.mouseMidi || [self.keyboardMidis containsIndex:midi]) {
 			[[NSColor colorWithCalibratedRed:0.95 green:0.45 blue:0.08 alpha:1.0] setFill];
 			[NSBezierPath fillRect:NSMakeRect(white * whiteWidth, 0, whiteWidth, self.bounds.size.height)];
 		}
@@ -104,7 +116,7 @@ static const u8 kSequencerKeyIds[] = {0, 1, 2, 3, 4, 5, 6, 7};
 			if (n % 12 == 0 || n % 12 == 2 || n % 12 == 4 || n % 12 == 5 || n % 12 == 7 || n % 12 == 9 || n % 12 == 11)
 				whiteBefore++;
 		CGFloat x = whiteBefore * whiteWidth - blackWidth / 2.0;
-		BOOL pressed = midi == self.mouseMidi || midi == self.keyboardMidi;
+		BOOL pressed = midi == self.mouseMidi || [self.keyboardMidis containsIndex:midi];
 		[(pressed ? [NSColor colorWithCalibratedRed:0.95 green:0.45 blue:0.08 alpha:1.0] : [NSColor colorWithWhite:0.08 alpha:1.0]) setFill];
 		NSRect key = NSMakeRect(x, self.bounds.size.height - blackHeight, blackWidth, blackHeight);
 		[NSBezierPath fillRect:key];
@@ -141,7 +153,8 @@ static const u8 kSequencerKeyIds[] = {0, 1, 2, 3, 4, 5, 6, 7};
 	if (event.isARepeat) return;
 	NSUInteger midi = [self midiForKeyEvent:event];
 	if (midi != NSNotFound && midi <= 48) {
-		self.keyboardMidi = midi;
+		if ([self.keyboardMidis containsIndex:midi]) return;
+		[self.keyboardMidis addIndex:midi];
 		[self.target pianoView:self pressMidi:midi];
 		[self setNeedsDisplay:YES];
 	} else [super keyDown:event];
@@ -150,9 +163,9 @@ static const u8 kSequencerKeyIds[] = {0, 1, 2, 3, 4, 5, 6, 7};
 - (void)keyUp:(NSEvent *)event
 {
 	NSUInteger midi = [self midiForKeyEvent:event];
-	if (midi != NSNotFound && midi == self.keyboardMidi) {
+	if (midi != NSNotFound && [self.keyboardMidis containsIndex:midi]) {
 		[self.target pianoView:self releaseMidi:midi];
-		self.keyboardMidi = NSNotFound;
+		[self.keyboardMidis removeIndex:midi];
 		[self setNeedsDisplay:YES];
 	} else [super keyUp:event];
 }
@@ -204,6 +217,7 @@ static const u8 kSequencerKeyIds[] = {0, 1, 2, 3, 4, 5, 6, 7};
 @property(nonatomic, strong) NSButton *runButton;
 @property(nonatomic, strong) NSTimer *timer;
 @property(nonatomic, strong) NSString *logPath;
+@property(nonatomic, assign) AudioUnit audioUnit;
 @property(nonatomic, assign) Emulator *emulator;
 @property(nonatomic, assign) Z80 *z80;
 @property(nonatomic, assign) BOOL loaded;
@@ -213,6 +227,9 @@ static const u8 kSequencerKeyIds[] = {0, 1, 2, 3, 4, 5, 6, 7};
 @implementation AppDelegate {
 	Emulator _emu;
 	Z80 _cpu;
+	BOOL _loggedVoiceActive[8];
+	BOOL _loggedVoiceLooping[8];
+	u32 _loggedVoiceAddress[8];
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification
@@ -223,8 +240,54 @@ static const u8 kSequencerKeyIds[] = {0, 1, 2, 3, 4, 5, 6, 7};
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	self.emulator = &_emu;
 	self.z80 = &_cpu;
+	memset(self.emulator, 0, sizeof(*self.emulator));
+	memset(self.z80, 0, sizeof(*self.z80));
+	[self startAudio];
 	[self buildMenu];
 	[self buildWindow];
+}
+
+- (void)startAudio
+{
+	AudioComponentDescription description = {
+		.componentType = kAudioUnitType_Output,
+		.componentSubType = kAudioUnitSubType_DefaultOutput,
+		.componentManufacturer = kAudioUnitManufacturer_Apple,
+		.componentFlags = 0,
+		.componentFlagsMask = 0
+	};
+	AudioComponent component = AudioComponentFindNext(NULL, &description);
+	if(!component || AudioComponentInstanceNew(component, &_audioUnit) != noErr) {
+		printf("Audio output unavailable\n");
+		return;
+	}
+	AudioStreamBasicDescription format = {
+		.mSampleRate = 44100,
+		.mFormatID = kAudioFormatLinearPCM,
+		.mFormatFlags = kAudioFormatFlagsNativeFloatPacked,
+		.mBytesPerPacket = sizeof(float) * 2,
+		.mFramesPerPacket = 1,
+		.mBytesPerFrame = sizeof(float) * 2,
+		.mChannelsPerFrame = 2,
+		.mBitsPerChannel = 32
+	};
+	AudioUnitSetProperty(_audioUnit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &format, sizeof(format));
+	AURenderCallbackStruct callback = {.inputProc = EmulatorAudioRender, .inputProcRefCon = self.emulator};
+	AudioUnitSetProperty(_audioUnit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &callback, sizeof(callback));
+	if(AudioUnitInitialize(_audioUnit) != noErr || AudioOutputUnitStart(_audioUnit) != noErr) {
+		printf("Audio output initialization failed\n");
+		AudioComponentInstanceDispose(_audioUnit);
+		_audioUnit = NULL;
+	}
+}
+
+- (void)stopAudio
+{
+	if(!_audioUnit) return;
+	AudioOutputUnitStop(_audioUnit);
+	AudioUnitUninitialize(_audioUnit);
+	AudioComponentInstanceDispose(_audioUnit);
+	_audioUnit = NULL;
 }
 
 - (void)buildMenu
@@ -274,7 +337,7 @@ static const u8 kSequencerKeyIds[] = {0, 1, 2, 3, 4, 5, 6, 7};
 	self.piano = [[PianoView alloc] initWithFrame:NSMakeRect(30, 82, 700, 54)];
 	self.piano.target = self;
 	self.piano.mouseMidi = NSNotFound;
-	self.piano.keyboardMidi = NSNotFound;
+	self.piano.keyboardMidis = [NSMutableIndexSet indexSet];
 	[content addSubview:self.piano];
 
 	NSTextField *sequencerLabel = [NSTextField labelWithString:@"SEQUENCER"];
@@ -379,6 +442,7 @@ static const u8 kSequencerKeyIds[] = {0, 1, 2, 3, 4, 5, 6, 7};
 	(void)sender;
 	[self.timer invalidate];
 	self.timer = nil;
+	[self stopAudio];
 	[NSApp terminate:nil];
 }
 
@@ -389,6 +453,24 @@ static const u8 kSequencerKeyIds[] = {0, 1, 2, 3, 4, 5, 6, 7};
 		z80_run(self.z80, 1);
 		EMUStep(self.emulator);
 	}
+	for (unsigned int ch = 0; ch < 8; ++ch) {
+		EMUVoice *voice = &self.emulator->voice[ch];
+		if ((voice->active != _loggedVoiceActive[ch] || voice->looping != _loggedVoiceLooping[ch] ||
+		     voice->sample_addr != _loggedVoiceAddress[ch]) &&
+		    (voice->active || _loggedVoiceActive[ch])) {
+			unsigned int dmacs = ch / 2;
+			unsigned int dmach = ch % 2 ? 2 : 0;
+			DMACH *start = &self.emulator->dma[dmacs].channel[dmach];
+			DMACH *loop = &self.emulator->dma[dmacs].channel[dmach + 1];
+			printf("AUDIO VOICE %u %s looping=%u addr=%05X len=%04X loop=%05X:%04X ctrl=%02X startDMA=%04X:%04X loopDMA=%04X:%04X\n",
+				ch, voice->active ? "ON" : "OFF", voice->looping, voice->sample_addr, voice->sample_length,
+				voice->loop_addr, voice->loop_length, self.emulator->channel_cfg_h[ch],
+				start->addr, start->wc, loop->addr, loop->wc);
+			_loggedVoiceActive[ch] = voice->active;
+			_loggedVoiceLooping[ch] = voice->looping;
+			_loggedVoiceAddress[ch] = voice->sample_addr;
+		}
+	}
 	self.status.stringValue = [NSString stringWithFormat:@"PC %04X | LEDs %04X",
 		self.z80->state.pc, EMUGetLEDs(self.emulator)];
 	[self.panel setNeedsDisplay:YES];
@@ -397,13 +479,21 @@ static const u8 kSequencerKeyIds[] = {0, 1, 2, 3, 4, 5, 6, 7};
 - (void)pianoView:(PianoView *)piano pressMidi:(NSUInteger)midi
 {
 	(void)piano;
-	if (self.loaded) EMUPressKey(self.emulator, EMUKeyboardToKey((u8)midi));
+	if (self.loaded) {
+		u8 key = EMUKeyboardToKey((u8)midi);
+		printf("PIANO DOWN midi=%lu key=%02X\n", (unsigned long)midi, key);
+		EMUPressKey(self.emulator, key);
+	}
 }
 
 - (void)pianoView:(PianoView *)piano releaseMidi:(NSUInteger)midi
 {
 	(void)piano;
-	if (self.loaded) EMUReleaseKey(self.emulator, EMUKeyboardToKey((u8)midi));
+	if (self.loaded) {
+		u8 key = EMUKeyboardToKey((u8)midi);
+		printf("PIANO UP midi=%lu key=%02X\n", (unsigned long)midi, key);
+		EMUReleaseKey(self.emulator, key);
+	}
 }
 
 - (void)pressSequencerButton:(NSButton *)button

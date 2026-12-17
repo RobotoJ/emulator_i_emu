@@ -2,6 +2,7 @@
 #define __EMULATOR_H__
 
 #include "z80.h"
+#include <stddef.h>
 
 #ifndef LED
 #define LED(x)		(1 << ((x) - 1))
@@ -194,6 +195,17 @@ typedef struct {
 } DMA;
 
 typedef struct {
+	BOOL active;
+	u32 sample_addr;
+	u32 loop_addr;
+	u32 sample_length;
+	u32 loop_length;
+	BOOL looping;
+	double phase;
+	double step;
+} EMUVoice;
+
+typedef struct {
 	u8	rom[1024];
 	u8	ram[128 * 1024];
 
@@ -220,6 +232,8 @@ typedef struct {
 	u64	keyboard;
 	u8	keyboard2;
 
+	EMUVoice voice[8];
+
 	Z80*	z80;
 
 	u64	cycle;
@@ -241,6 +255,9 @@ void	EMUWritePIO(Emulator* ctx, BOOL ab, BOOL cd, u8 data);
 void	EMUWriteSIO(Emulator* ctx, BOOL ab, BOOL cd, u8 data);
 
 void	EMUStep(Emulator* ctx);
+
+/* Portable PCM renderer. The command-line build may ignore this API. */
+void	EMUAudioRender(Emulator* ctx, float* samples, size_t frames, unsigned int sample_rate);
 
 void	EMUStepFDD(Emulator* ctx);
 

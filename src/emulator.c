@@ -1193,12 +1193,122 @@ void EMUWriteDMA(Emulator* ctx, unsigned int dmacs, u8 addr, u8 data)
 	}
 }
 
+static unsigned int EMUVoiceDMAController(unsigned int ch)
+{
+	/* Each DMA controller supplies a pair of voice channels: DMA0 -> CH0/1,
+	 * DMA1 -> CH2/3, DMA2 -> CH4/5, and DMA3 -> CH6/7. DMA0 is also used
+	 * for floppy transfers when the voice channels are idle. */
+	return ch / 2;
+}
+
+static unsigned int EMUDMAControllerFirstVoice(unsigned int dmacs)
+{
+	return dmacs * 2;
+}
+
+static void EMUUpdateVoice(Emulator* ctx, unsigned int ch)
+{
+	if(ch >= 8) return;
+
+	u8 high = ctx->channel_cfg_h[ch];
+	u16 value = (((u16) high) << 8) | ctx->channel_cfg_l[ch];
+	u16 timer = value & 0x3FF;
+	double frequency = 11.55e6 / (0x1000 - (0xC00 | timer));
+	unsigned int dmacs = EMUVoiceDMAController(ch);
+	unsigned int dmach = ch % 2 ? 2 : 0;
+	DMACH* start = &ctx->dma[dmacs].channel[dmach];
+	DMACH* loop = &ctx->dma[dmacs].channel[dmach + 1];
+	EMUVoice* voice = &ctx->voice[ch];
+	u32 bank = (high & _BV(4)) ? 0x10000 : 0;
+	BOOL sound_bank = (bank | start->addr) >= 0x2000 && (bank | start->addr) < 0x10000;
+	if(bank) sound_bank = (bank | start->addr) >= 0x12000 && (bank | start->addr) < 0x20000;
+
+	voice->sample_addr = bank | start->addr;
+	voice->loop_addr = bank | loop->addr;
+	voice->sample_length = (u32) start->wc + 1;
+	voice->loop_length = (u32) loop->wc + 1;
+	voice->looping = !!loop->autoinit;
+	voice->step = frequency / 44100.0;
+	/* Firmware starts a voice with GATE asserted and the reset output
+	 * deasserted (the CHnCSH value seen in traces is 0x6E). */
+	voice->active = sound_bank && (high & _BV(3)) && (high & _BV(2)) && voice->sample_length > 1;
+	if(!voice->active) voice->phase = 0;
+}
+
+static s16 EMUDecodeSample(u8 compressed)
+{
+	s8 value = (s8) compressed;
+	int sign = value < 0;
+	int absolute = value & 0x7F;
+	int exponent = absolute >> 4;
+	int mantissa = value & 0x0F;
+	int decoded = (1 << exponent) * (2 * mantissa + 33) - 33;
+	return (s16) ((sign ? -decoded : decoded) * 4);
+}
+
+void EMUAudioRender(Emulator* ctx, float* samples, size_t frames, unsigned int sample_rate)
+{
+	if(!samples || !sample_rate) return;
+	memset(samples, 0, frames * 2 * sizeof(float));
+
+	for(unsigned int ch = 0; ch < 8; ++ch) {
+		EMUVoice* voice = &ctx->voice[ch];
+		if(!voice->active || voice->sample_addr >= sizeof(ctx->ram)) continue;
+		voice->step = (11.55e6 / (0x1000 - (0xC00 | ((((u16) ctx->channel_cfg_h[ch]) << 8 | ctx->channel_cfg_l[ch]) & 0x3FF)))) / (double) sample_rate;
+		for(size_t frame = 0; frame < frames; ++frame) {
+			u32 offset = (u32) voice->phase;
+			u32 address;
+			if(offset < voice->sample_length) {
+				address = voice->sample_addr + offset;
+			} else {
+				/* The firmware enables auto-initialize on the loop DMA channel
+				 * while a key is held, then clears it on key-up. Do not keep
+				 * repeating a released voice's loop. */
+				if(!voice->looping) {
+					voice->active = FALSE;
+					break;
+				}
+				u32 loop_addr = voice->loop_addr;
+				u32 loop_length = voice->loop_length;
+				if(loop_addr < 0x2000 || loop_addr >= sizeof(ctx->ram) || loop_length == 0 ||
+				   loop_addr + loop_length > sizeof(ctx->ram)) {
+					loop_addr = voice->sample_addr;
+					loop_length = voice->sample_length;
+				}
+				if(loop_length == 0) {
+					voice->active = FALSE;
+					break;
+				}
+				double loop_phase = voice->phase - voice->sample_length;
+				while(loop_phase >= loop_length) loop_phase -= loop_length;
+				voice->phase = voice->sample_length + loop_phase;
+				address = loop_addr + (u32) loop_phase;
+			}
+			if(address >= sizeof(ctx->ram)) {
+				voice->active = FALSE;
+				break;
+			}
+			float value = (float) EMUDecodeSample(ctx->ram[address]) / 32768.0f;
+			samples[frame * 2] += value * 0.12f;
+			samples[frame * 2 + 1] += value * 0.12f;
+			voice->phase += voice->step;
+		}
+	}
+}
+
 void EMUStepDMA(Emulator* ctx)
 {
 	for(unsigned int dmacs = 0; dmacs < 5; dmacs++) {
 		DMA* dma = &ctx->dma[dmacs];
 
 		for(unsigned int i = 0; i < 4; i++) {
+			/* Only DMA0/channel0 is currently connected to a modeled transfer
+			 * endpoint (the floppy). Advancing the other channels without
+			 * servicing their DREQs burns their counts and masks them after a
+			 * short time, which also destroys the voice descriptors used by the
+			 * audio renderer. */
+			if(dmacs != 0 || i != 0) continue;
+
 			DMACH* ch = &dma->channel[i];
 			if(!ch->mask && ch->mode == 1) {
 				if(ch->timer < 100) {
@@ -1408,7 +1518,7 @@ static void get_keyname(char* out, unsigned int key)
 
 void EMUPrintCHConfig(Emulator* ctx, unsigned int ch)
 {
-	unsigned int dmacs = ch / 2;
+	unsigned int dmacs = EMUVoiceDMAController(ch);
 	unsigned int dmach = ch % 2 ? 2 : 0;
 
 	u8 chncsl = ctx->channel_cfg_l[ch];
@@ -1504,6 +1614,7 @@ void z80out(void* context, u16 addr, u8 data)
 		case 0x80:
 			/* CH0CSL */
 			ctx->channel_cfg_l[0] = data;
+			EMUUpdateVoice(ctx, 0);
 #ifdef DEBUG_CH
 			printf("CH0CSL = %02X ", data);
 			EMUPrintCH(ctx, 0);
@@ -1512,6 +1623,7 @@ void z80out(void* context, u16 addr, u8 data)
 		case 0x81:
 			/* CH0CSH */
 			ctx->channel_cfg_h[0] = data;
+			EMUUpdateVoice(ctx, 0);
 #ifdef DEBUG_CH
 			printf("CH0CSH = %02X ", data);
 			EMUPrintCH(ctx, 0);
@@ -1523,6 +1635,7 @@ void z80out(void* context, u16 addr, u8 data)
 		case 0x82:
 			/* CH1CSL */
 			ctx->channel_cfg_l[1] = data;
+			EMUUpdateVoice(ctx, 1);
 #ifdef DEBUG_CH
 			printf("CH1CSL = %02X ", data);
 			EMUPrintCH(ctx, 1);
@@ -1531,6 +1644,7 @@ void z80out(void* context, u16 addr, u8 data)
 		case 0x83:
 			/* CH1CSH */
 			ctx->channel_cfg_h[1] = data;
+			EMUUpdateVoice(ctx, 1);
 #ifdef DEBUG_CH
 			printf("CH1CSH = %02X ", data);
 			EMUPrintCH(ctx, 1);
@@ -1542,6 +1656,7 @@ void z80out(void* context, u16 addr, u8 data)
 		case 0x84:
 			/* CH2CSL */
 			ctx->channel_cfg_l[2] = data;
+			EMUUpdateVoice(ctx, 2);
 #ifdef DEBUG_CH
 			printf("CH2CSL = %02X ", data);
 			EMUPrintCH(ctx, 2);
@@ -1550,6 +1665,7 @@ void z80out(void* context, u16 addr, u8 data)
 		case 0x85:
 			/* CH2CSH */
 			ctx->channel_cfg_h[2] = data;
+			EMUUpdateVoice(ctx, 2);
 #ifdef DEBUG_CH
 			printf("CH2CSH = %02X ", data);
 			EMUPrintCH(ctx, 2);
@@ -1561,6 +1677,7 @@ void z80out(void* context, u16 addr, u8 data)
 		case 0x86:
 			/* CH3CSL */
 			ctx->channel_cfg_l[3] = data;
+			EMUUpdateVoice(ctx, 3);
 #ifdef DEBUG_CH
 			printf("CH3CSL = %02X ", data);
 			EMUPrintCH(ctx, 3);
@@ -1569,6 +1686,7 @@ void z80out(void* context, u16 addr, u8 data)
 		case 0x87:
 			/* CH3CSH */
 			ctx->channel_cfg_h[3] = data;
+			EMUUpdateVoice(ctx, 3);
 #ifdef DEBUG_CH
 			printf("CH3CSH = %02X ", data);
 			EMUPrintCH(ctx, 3);
@@ -1580,6 +1698,7 @@ void z80out(void* context, u16 addr, u8 data)
 		case 0x88:
 			/* CH4CSL */
 			ctx->channel_cfg_l[4] = data;
+			EMUUpdateVoice(ctx, 4);
 #ifdef DEBUG_CH
 			printf("CH4CSL = %02X ", data);
 			EMUPrintCH(ctx, 4);
@@ -1588,6 +1707,7 @@ void z80out(void* context, u16 addr, u8 data)
 		case 0x89:
 			/* CH4CSH */
 			ctx->channel_cfg_h[4] = data;
+			EMUUpdateVoice(ctx, 4);
 #ifdef DEBUG_CH
 			printf("CH4CSH = %02X ", data);
 			EMUPrintCH(ctx, 4);
@@ -1599,6 +1719,7 @@ void z80out(void* context, u16 addr, u8 data)
 		case 0x8A:
 			/* CH5CSL */
 			ctx->channel_cfg_l[5] = data;
+			EMUUpdateVoice(ctx, 5);
 #ifdef DEBUG_CH
 			printf("CH5CSL = %02X ", data);
 			EMUPrintCH(ctx, 5);
@@ -1607,6 +1728,7 @@ void z80out(void* context, u16 addr, u8 data)
 		case 0x8B:
 			/* CH5CSH */
 			ctx->channel_cfg_h[5] = data;
+			EMUUpdateVoice(ctx, 5);
 #ifdef DEBUG_CH
 			printf("CH5CSH = %02X ", data);
 			EMUPrintCH(ctx, 5);
@@ -1618,6 +1740,7 @@ void z80out(void* context, u16 addr, u8 data)
 		case 0x8C:
 			/* CH6CSL */
 			ctx->channel_cfg_l[6] = data;
+			EMUUpdateVoice(ctx, 6);
 #ifdef DEBUG_CH
 			printf("CH6CSL = %02X ", data);
 			EMUPrintCH(ctx, 6);
@@ -1626,6 +1749,7 @@ void z80out(void* context, u16 addr, u8 data)
 		case 0x8D:
 			/* CH6CSH */
 			ctx->channel_cfg_h[6] = data;
+			EMUUpdateVoice(ctx, 6);
 #ifdef DEBUG_CH
 			printf("CH6CSH = %02X ", data);
 			EMUPrintCH(ctx, 6);
@@ -1637,6 +1761,7 @@ void z80out(void* context, u16 addr, u8 data)
 		case 0x8E:
 			/* CH7CSL */
 			ctx->channel_cfg_l[7] = data;
+			EMUUpdateVoice(ctx, 7);
 #ifdef DEBUG_CH
 			printf("CH7CSL = %02X ", data);
 			EMUPrintCH(ctx, 7);
@@ -1645,6 +1770,7 @@ void z80out(void* context, u16 addr, u8 data)
 		case 0x8F:
 			/* CH7CSH */
 			ctx->channel_cfg_h[7] = data;
+			EMUUpdateVoice(ctx, 7);
 #ifdef DEBUG_CH
 			printf("CH7CSH = %02X ", data);
 			EMUPrintCH(ctx, 7);
@@ -1688,6 +1814,11 @@ void z80out(void* context, u16 addr, u8 data)
 					dmacs = 4;
 				}
 				EMUWriteDMA(ctx, dmacs, addr & 0x0F, data);
+				if(dmacs < 4) {
+					unsigned int voice = EMUDMAControllerFirstVoice(dmacs);
+					EMUUpdateVoice(ctx, voice);
+					EMUUpdateVoice(ctx, voice + 1);
+				}
 			} else {
 #ifdef DEBUG_IO
 				printf("UNKNOWN OUT: %02X = %02X\n", addr & 0xFF, data);
